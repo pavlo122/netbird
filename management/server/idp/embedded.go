@@ -52,7 +52,7 @@ type EmbeddedIdPConfig struct {
 
 // EmbeddedStorageConfig holds storage configuration for the embedded IdP.
 type EmbeddedStorageConfig struct {
-	// Type is the storage type (currently only "sqlite3" is supported)
+	// Type is the storage type ("sqlite3", "postgres", or "mysql")
 	Type string
 	// Config contains type-specific configuration
 	Config EmbeddedStorageTypeConfig
@@ -62,6 +62,8 @@ type EmbeddedStorageConfig struct {
 type EmbeddedStorageTypeConfig struct {
 	// File is the path to the SQLite database file (for sqlite3 type)
 	File string
+	// DSN is the datasource name/connection string (for postgres/mysql type)
+	DSN string
 }
 
 // OwnerConfig represents the initial owner/admin user for the embedded IdP.
@@ -82,8 +84,21 @@ func (c *EmbeddedIdPConfig) ToYAMLConfig() (*dex.YAMLConfig, error) {
 	if c.Storage.Type == "" {
 		c.Storage.Type = "sqlite3"
 	}
-	if c.Storage.Type == "sqlite3" && c.Storage.Config.File == "" {
-		return nil, fmt.Errorf("storage file is required for sqlite3")
+
+	storageConfig := map[string]interface{}{}
+	switch c.Storage.Type {
+	case "sqlite3":
+		if c.Storage.Config.File == "" {
+			return nil, fmt.Errorf("storage file is required for sqlite3")
+		}
+		storageConfig["file"] = c.Storage.Config.File
+	case "postgres", "mysql":
+		if c.Storage.Config.DSN == "" {
+			return nil, fmt.Errorf("storage dsn is required for %s", c.Storage.Type)
+		}
+		storageConfig["dsn"] = c.Storage.Config.DSN
+	default:
+		return nil, fmt.Errorf("unsupported storage type: %s", c.Storage.Type)
 	}
 
 	// Build CLI redirect URIs including the device callback (both relative and absolute)
@@ -101,9 +116,7 @@ func (c *EmbeddedIdPConfig) ToYAMLConfig() (*dex.YAMLConfig, error) {
 		Issuer: c.Issuer,
 		Storage: dex.Storage{
 			Type: c.Storage.Type,
-			Config: map[string]interface{}{
-				"file": c.Storage.Config.File,
-			},
+			Config: storageConfig,
 		},
 		Web: dex.Web{
 			AllowedOrigins: []string{"*"},

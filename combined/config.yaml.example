@@ -99,6 +99,7 @@ server:
     #   password: "initial-password"
 
   # Store configuration
+  # Used for management data and embedded IdP data.
   store:
     engine: "sqlite"  # sqlite, postgres, or mysql
     dsn: ""  # Connection string for postgres or mysql

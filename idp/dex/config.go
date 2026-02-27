@@ -5,7 +5,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"net/url"
 	"os"
+	"reflect"
+	"strconv"
+	"strings"
 	"time"
 
 	"golang.org/x/crypto/bcrypt"
@@ -195,8 +199,153 @@ func (s *Storage) OpenStorage(logger *slog.Logger) (storage.Storage, error) {
 			return nil, fmt.Errorf("sqlite3 storage requires 'file' config")
 		}
 		return (&sql.SQLite3{File: file}).Open(logger)
+	case "postgres":
+		dsn, _ := s.Config["dsn"].(string)
+		if dsn == "" {
+			return nil, fmt.Errorf("postgres storage requires 'dsn' config")
+		}
+		cfg, err := parsePostgresDSN(dsn)
+		if err != nil {
+			return nil, err
+		}
+		return cfg.Open(logger)
+	case "mysql":
+		dsn, _ := s.Config["dsn"].(string)
+		if dsn == "" {
+			return nil, fmt.Errorf("mysql storage requires 'dsn' config")
+		}
+		cfg, err := parseMySQLDSN(dsn)
+		if err != nil {
+			return nil, err
+		}
+		return cfg.Open(logger)
 	default:
 		return nil, fmt.Errorf("unsupported storage type: %s", s.Type)
+	}
+}
+
+func parsePostgresDSN(dsn string) (*sql.Postgres, error) {
+	if strings.Contains(dsn, "://") {
+		u, err := url.Parse(dsn)
+		if err != nil {
+			return nil, fmt.Errorf("invalid postgres dsn: %w", err)
+		}
+		if u.User == nil {
+			return nil, fmt.Errorf("invalid postgres dsn: missing user")
+		}
+		user := u.User.Username()
+		password, _ := u.User.Password()
+		database := strings.TrimPrefix(u.Path, "/")
+		host := u.Hostname()
+		cfg := &sql.Postgres{
+			Database: database,
+			User:     user,
+			Password: password,
+			Host:     host,
+		}
+		if portStr := u.Port(); portStr != "" {
+			if port, err := strconv.Atoi(portStr); err == nil {
+				setOptionalPort(cfg, uint16(port))
+			}
+		}
+		return cfg, nil
+	}
+
+	cfg := map[string]string{}
+	for _, part := range strings.Fields(dsn) {
+		kv := strings.SplitN(part, "=", 2)
+		if len(kv) == 2 {
+			cfg[strings.TrimSpace(kv[0])] = strings.TrimSpace(kv[1])
+		}
+	}
+
+	if cfg["dbname"] == "" || cfg["user"] == "" || cfg["host"] == "" {
+		return nil, fmt.Errorf("invalid postgres dsn: expected URL or key/value format with dbname/user/host")
+	}
+	pg := &sql.Postgres{
+		Database: cfg["dbname"],
+		User:     cfg["user"],
+		Password: cfg["password"],
+		Host:     cfg["host"],
+	}
+	if portStr := cfg["port"]; portStr != "" {
+		if port, err := strconv.Atoi(portStr); err == nil {
+			setOptionalPort(pg, uint16(port))
+		}
+	}
+	return pg, nil
+}
+
+func parseMySQLDSN(dsn string) (*sql.MySQL, error) {
+	beforeAt, afterAt, found := strings.Cut(dsn, "@")
+	if !found {
+		return nil, fmt.Errorf("invalid mysql dsn: missing '@'")
+	}
+
+	user, password, hasPass := strings.Cut(beforeAt, ":")
+	if !hasPass {
+		password = ""
+		user = beforeAt
+	}
+
+	var host, database string
+	if strings.HasPrefix(afterAt, "tcp(") {
+		endIdx := strings.Index(afterAt, ")")
+		if endIdx == -1 {
+			return nil, fmt.Errorf("invalid mysql dsn: malformed tcp() host")
+		}
+		host = afterAt[len("tcp("):endIdx]
+		rest := strings.TrimPrefix(afterAt[endIdx+1:], "/")
+		database, _, _ = strings.Cut(rest, "?")
+	} else {
+		rest := strings.TrimPrefix(afterAt, "/")
+		database, _, _ = strings.Cut(rest, "?")
+	}
+
+	if user == "" || host == "" || database == "" {
+		return nil, fmt.Errorf("invalid mysql dsn: expected user[:pass]@tcp(host:port)/dbname")
+	}
+
+	port := uint16(3306)
+	hostName := host
+	if strings.Contains(host, ":") {
+		h, p, found := strings.Cut(host, ":")
+		if found {
+			if parsedPort, convErr := strconv.Atoi(p); convErr == nil && parsedPort > 0 && parsedPort <= 65535 {
+				port = uint16(parsedPort)
+			}
+			hostName = h
+		}
+	}
+
+	cfg := &sql.MySQL{
+		Database: database,
+		User:     user,
+		Password: password,
+		Host:     hostName,
+	}
+	setOptionalPort(cfg, port)
+	return cfg, nil
+}
+
+func setOptionalPort(cfg interface{}, port uint16) {
+	rv := reflect.ValueOf(cfg)
+	if rv.Kind() != reflect.Ptr || rv.IsNil() {
+		return
+	}
+	elem := rv.Elem()
+	if elem.Kind() != reflect.Struct {
+		return
+	}
+	field := elem.FieldByName("Port")
+	if !field.IsValid() || !field.CanSet() {
+		return
+	}
+	switch field.Kind() {
+	case reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uint:
+		field.SetUint(uint64(port))
+	case reflect.Int16, reflect.Int32, reflect.Int64, reflect.Int:
+		field.SetInt(int64(port))
 	}
 }
 

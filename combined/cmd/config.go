@@ -134,16 +134,9 @@ type AuthConfig struct {
 	Issuer                string            `yaml:"issuer"`
 	LocalAuthDisabled     bool              `yaml:"localAuthDisabled"`
 	SignKeyRefreshEnabled bool              `yaml:"signKeyRefreshEnabled"`
-	Storage               AuthStorageConfig `yaml:"storage"`
 	DashboardRedirectURIs []string          `yaml:"dashboardRedirectURIs"`
 	CLIRedirectURIs       []string          `yaml:"cliRedirectURIs"`
 	Owner                 *AuthOwnerConfig  `yaml:"owner,omitempty"`
-}
-
-// AuthStorageConfig contains auth storage settings
-type AuthStorageConfig struct {
-	Type string `yaml:"type"`
-	File string `yaml:"file"`
 }
 
 // AuthOwnerConfig contains initial admin user settings
@@ -193,9 +186,6 @@ func DefaultConfig() *CombinedConfig {
 			StunPorts:          []int{3478},
 			DataDir:            "/var/lib/netbird/",
 			Auth: AuthConfig{
-				Storage: AuthStorageConfig{
-					Type: "sqlite3",
-				},
 			},
 			Store: StoreConfig{
 				Engine: "sqlite",
@@ -215,9 +205,6 @@ func DefaultConfig() *CombinedConfig {
 		Management: ManagementConfig{
 			DataDir: "/var/lib/netbird/",
 			Auth: AuthConfig{
-				Storage: AuthStorageConfig{
-					Type: "sqlite3",
-				},
 			},
 			Relays: RelaysConfig{
 				CredentialsTTL: "12h",
@@ -599,9 +586,29 @@ func (c *CombinedConfig) ToManagementConfig() (*nbconfig.Config, error) {
 	httpConfig := &nbconfig.HttpServerConfig{}
 
 	// Build embedded IDP config (always enabled in combined server)
-	storageFile := mgmt.Auth.Storage.File
-	if storageFile == "" {
+	// Storage backend follows the management store backend.
+	storageType := strings.ToLower(strings.TrimSpace(mgmt.Store.Engine))
+	if storageType == "" {
+		storageType = "sqlite"
+	}
+
+	idpStorageType := storageType
+	if storageType == "sqlite" {
+		idpStorageType = "sqlite3"
+	}
+
+	storageFile := ""
+	storageDSN := ""
+	switch idpStorageType {
+	case "sqlite3":
 		storageFile = path.Join(mgmt.DataDir, "idp.db")
+	case "postgres", "mysql":
+		if strings.TrimSpace(mgmt.Store.DSN) == "" {
+			return nil, fmt.Errorf("server.store.dsn is required when server.store.engine is %s", idpStorageType)
+		}
+		storageDSN = mgmt.Store.DSN
+	default:
+		return nil, fmt.Errorf("unsupported server.store.engine: %s (supported: sqlite, postgres, mysql)", storageType)
 	}
 
 	embeddedIdP := &idp.EmbeddedIdPConfig{
@@ -610,9 +617,10 @@ func (c *CombinedConfig) ToManagementConfig() (*nbconfig.Config, error) {
 		LocalAuthDisabled:     mgmt.Auth.LocalAuthDisabled,
 		SignKeyRefreshEnabled: mgmt.Auth.SignKeyRefreshEnabled,
 		Storage: idp.EmbeddedStorageConfig{
-			Type: mgmt.Auth.Storage.Type,
+			Type: idpStorageType,
 			Config: idp.EmbeddedStorageTypeConfig{
 				File: storageFile,
+				DSN:  storageDSN,
 			},
 		},
 		DashboardRedirectURIs: mgmt.Auth.DashboardRedirectURIs,
@@ -671,7 +679,7 @@ func ApplyEmbeddedIdPConfig(ctx context.Context, cfg *nbconfig.Config, mgmtPort 
 	if cfg.EmbeddedIdP.Storage.Type == "" {
 		cfg.EmbeddedIdP.Storage.Type = "sqlite3"
 	}
-	if cfg.EmbeddedIdP.Storage.Config.File == "" && cfg.Datadir != "" {
+	if cfg.EmbeddedIdP.Storage.Type == "sqlite3" && cfg.EmbeddedIdP.Storage.Config.File == "" && cfg.Datadir != "" {
 		cfg.EmbeddedIdP.Storage.Config.File = path.Join(cfg.Datadir, "idp.db")
 	}
 
